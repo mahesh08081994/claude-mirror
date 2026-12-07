@@ -1,0 +1,59 @@
+{
+  "app": {
+    "name": "Ticket Desk",
+    "description": "Our internal ticketing tool"
+  },
+  "actions": [
+    {
+      "name": "search_tickets",
+      "description": "Search tickets by words and status, newest first. Returns at most 50.",
+      "method": "GET",
+      "path": "/api/tickets",
+      "input": {
+        "q": { "type": "string", "description": "Words to search for" },
+        "status": { "type": "string", "enum": ["open", "pending", "closed"] },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 }
+      }
+    },
+    {
+      "name": "get_ticket",
+      "description": "Get one ticket with its details.",
+      "method": "GET",
+      "path": "/api/tickets/{id}",
+      "input": {
+        "id": { "type": "string", "description": "Ticket ID, like INC-1234" }
+      }
+    },
+    {
+      "name": "list_comments",
+      "description": "List the comments on a ticket, oldest first.",
+      "method": "GET",
+      "path": "/api/tickets/{id}/comments",
+      "input": {
+        "id": { "type": "string" }
+      }
+    },
+    {
+      "name": "add_comment",
+      "description": "Add a comment to a ticket.",
+      "method": "POST",
+      "path": "/api/tickets/{id}/comments",
+      "input": {
+        "id": { "type": "string" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 4000 }
+      },
+      "required": ["text"]
+    },
+    {
+      "name": "set_ticket_status",
+      "description": "Change a ticket's status.",
+      "method": "PATCH",
+      "path": "/api/tickets/{id}",
+      "input": {
+        "id": { "type": "string" },
+        "status": { "type": "string", "enum": ["open", "pending", "closed"] }
+      },
+      "required": ["status"]
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "name": "app-connector",
+  "version": "1.0.0",
+  "description": "A small MCP connector that lets Claude read from (and, if you allow it, change) your own application through its HTTP API. Built for Azure Container Apps with scale to zero.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "check": "node src/check.js",
+    "test": "node --test --test-reporter=spec \"test/*.test.js\""
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "ajv": "8.20.0",
+    "yaml": "2.9.1"
+  }
+}
