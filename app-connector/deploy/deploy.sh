@@ -7,7 +7,8 @@
 #   IMAGE=ghcr.io/<your-github-name>/<repo>:latest ./deploy/deploy.sh
 #
 # Run it again any time to change settings or pick up a new image. See README.md
-# for every setting.
+# for every setting. In GitHub Actions it never prints the token: it writes a job
+# summary that says where to read it in Azure instead.
 set -euo pipefail
 
 # ----- settings (override any of these with environment variables) -----
@@ -16,6 +17,9 @@ RESOURCE_GROUP="${RESOURCE_GROUP:-rg-app-connector}"
 LOCATION="${LOCATION:-westeurope}"
 ENVIRONMENT_NAME="${ENVIRONMENT_NAME:-cae-app-connector}"
 CONTAINER_APP="${CONTAINER_APP:-app-connector}"
+ENVIRONMENT_ID="${ENVIRONMENT_ID:-}"        # use an existing Container Apps environment (its full resource ID)
+REGISTRY_SERVER="${REGISTRY_SERVER:-}"      # a private Azure Container Registry, like myacr.azurecr.io
+REGISTRY_IDENTITY="${REGISTRY_IDENTITY:-}"  # resource ID of a managed identity with AcrPull on that registry
 
 APP_NAME="${APP_NAME:-}"
 APP_BASE_URL="${APP_BASE_URL:-}"
@@ -48,6 +52,8 @@ info() { printf '  %s\n' "$*"; }
 warn() { printf '  \033[33mNote:\033[0m %s\n' "$*"; }
 die()  { printf '\n\033[31mError:\033[0m %s\n' "$*" >&2; exit 1; }
 is_true() { [[ "${1,,}" =~ ^(1|true|yes|on)$ ]]; }
+in_ci=false
+[[ "${GITHUB_ACTIONS:-}" == "true" ]] && in_ci=true
 tf() { if is_true "$1"; then echo true; else echo false; fi; }
 az_quiet() { az "$@" -o none --only-show-errors; }
 
@@ -59,6 +65,12 @@ command -v curl >/dev/null || die "curl is needed."
 [[ "$IMAGE" != *"<"* && "$IMAGE" != *">"* ]] || die "Replace the <...> parts of IMAGE with your own names."
 [[ "$IMAGE" == "${IMAGE,,}" ]] || die "IMAGE must be all lowercase (GitHub's registry needs that): ${IMAGE,,}"
 if [[ -n "$GHCR_TOKEN" && -z "$GHCR_USERNAME" ]]; then die "Set GHCR_USERNAME (your GitHub user name) together with GHCR_TOKEN."; fi
+if [[ -n "$REGISTRY_SERVER" || -n "$REGISTRY_IDENTITY" ]]; then
+  [[ -n "$REGISTRY_SERVER" && -n "$REGISTRY_IDENTITY" ]] || die "Set REGISTRY_SERVER and REGISTRY_IDENTITY together."
+  [[ -z "$GHCR_TOKEN" ]] || die "Use either REGISTRY_SERVER/REGISTRY_IDENTITY or GHCR_USERNAME/GHCR_TOKEN, not both."
+fi
+env_label="$ENVIRONMENT_NAME"
+[[ -n "$ENVIRONMENT_ID" ]] && env_label="${ENVIRONMENT_ID##*/} (existing)"
 
 if [[ -n "$ACTIONS_FILE" && -n "$OPENAPI_URL" ]]; then die "Set ACTIONS_FILE or OPENAPI_URL, not both."; fi
 mode=demo
@@ -120,7 +132,7 @@ fi
 say "About to deploy App Connector"
 info "Subscription:   $sub"
 info "Resource group: $RESOURCE_GROUP ($LOCATION)"
-info "Container app:  $CONTAINER_APP (environment $ENVIRONMENT_NAME)"
+info "Container app:  $CONTAINER_APP (environment $env_label)"
 info "Image:          $IMAGE"
 if [[ "$mode" == app ]]; then info "Your app:       $APP_BASE_URL (actions from ${ACTIONS_FILE:-$OPENAPI_URL})"; else info "Your app:       none yet, so the built-in demo is used"; fi
 if is_true "$ALLOW_WRITES"; then info "Changes:        allowed when you ask Claude for them"; else info "Changes:        turned off (read-only)"; fi
@@ -140,9 +152,15 @@ if ! az group show -n "$RESOURCE_GROUP" -o none 2>/dev/null; then
   info "Creating resource group $RESOURCE_GROUP..."
   az_quiet group create -n "$RESOURCE_GROUP" -l "$LOCATION"
 fi
-if ! az containerapp env show -n "$ENVIRONMENT_NAME" -g "$RESOURCE_GROUP" -o none 2>/dev/null; then
-  info "Creating the Container Apps environment, without a Log Analytics workspace (a few minutes)..."
-  az_quiet containerapp env create -n "$ENVIRONMENT_NAME" -g "$RESOURCE_GROUP" -l "$LOCATION" --logs-destination none
+if [[ -n "$ENVIRONMENT_ID" ]]; then
+  az containerapp env show --ids "$ENVIRONMENT_ID" -o none 2>/dev/null || die "Can't find the Container Apps environment $ENVIRONMENT_ID"
+  environment="$ENVIRONMENT_ID"
+else
+  if ! az containerapp env show -n "$ENVIRONMENT_NAME" -g "$RESOURCE_GROUP" -o none 2>/dev/null; then
+    info "Creating the Container Apps environment, without a Log Analytics workspace (a few minutes)..."
+    az_quiet containerapp env create -n "$ENVIRONMENT_NAME" -g "$RESOURCE_GROUP" -l "$LOCATION" --logs-destination none
+  fi
+  environment="$ENVIRONMENT_NAME"
 fi
 
 token=""
@@ -154,6 +172,7 @@ if [[ -z "$token" ]]; then
   token="$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   new_token=true
 fi
+if $in_ci; then echo "::add-mask::$token"; fi
 
 secrets=("connector-token=$token")
 envs=("CONNECTOR_TOKEN=secretref:connector-token" "ALLOW_WRITES=$(tf "$ALLOW_WRITES")" "CONFIG_STAMP=$(date +%s)")
@@ -177,12 +196,17 @@ if ! $exists; then
   say "Creating the container app"
   registry=()
   [[ -n "$GHCR_TOKEN" ]] && registry=(--registry-server ghcr.io --registry-username "$GHCR_USERNAME" --registry-password "$GHCR_TOKEN")
-  az_quiet containerapp create -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" --environment "$ENVIRONMENT_NAME" \
+  [[ -n "$REGISTRY_SERVER" ]] && registry=(--registry-server "$REGISTRY_SERVER" --registry-identity "$REGISTRY_IDENTITY")
+  az_quiet containerapp create -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" --environment "$environment" \
     --image "$IMAGE" "${registry[@]}" --ingress external --target-port 8080 "${size[@]}" \
     --secrets "${secrets[@]}" --env-vars "${envs[@]}"
 else
   say "Updating the container app"
   if [[ -n "$GHCR_TOKEN" ]]; then az_quiet containerapp registry set -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" --server ghcr.io --username "$GHCR_USERNAME" --password "$GHCR_TOKEN"; fi
+  if [[ -n "$REGISTRY_SERVER" ]]; then
+    az_quiet containerapp identity assign -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" --user-assigned "$REGISTRY_IDENTITY"
+    az_quiet containerapp registry set -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" --server "$REGISTRY_SERVER" --identity "$REGISTRY_IDENTITY"
+  fi
   az_quiet containerapp secret set -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" --secrets "${secrets[@]}"
   az_quiet containerapp update -n "$CONTAINER_APP" -g "$RESOURCE_GROUP" --image "$IMAGE" "${size[@]}" --replace-env-vars "${envs[@]}"
   in_use=" ${secrets[*]%%=*} "
@@ -246,12 +270,40 @@ fi
 
 say "Done. App Connector is ready."
 info "Connector URL:  $url"
+read_token="az containerapp secret show -n $CONTAINER_APP -g $RESOURCE_GROUP --secret-name connector-token --query value -o tsv"
+if $in_ci; then
+  if $new_token; then state="new"; else state="unchanged"; fi
+  info "Token:          $state. It stays in Azure and is never printed here. Read it with:"
+  info "  $read_token"
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    if $new_token; then token_row="**new**: add it to Claude (see below)"; else token_row="unchanged"; fi
+    if is_true "$ALLOW_WRITES"; then changes_row="allowed, and you approve each one"; else changes_row="turned off (read-only)"; fi
+    if [[ "$mode" == app ]]; then target_row="$APP_BASE_URL"; else target_row="the built-in demo"; fi
+    {
+      echo "## App Connector deployed"
+      echo ""
+      echo "| | |"
+      echo "|---|---|"
+      echo "| Connector URL | $url |"
+      echo "| Token | $token_row |"
+      echo "| Changes | $changes_row |"
+      echo "| Works with | $target_row |"
+      echo ""
+      echo "Read the token in Azure Cloud Shell. It's never shown in these logs:"
+      echo ""
+      echo "    $read_token"
+      echo ""
+      echo "Add it to Claude: **Customize > Connectors > + Add > Add custom connector**. Use the URL above and the name **App Connector**. Set the sign-in method to **API key**, paste the token, and set **Send as** to **Authorization: Bearer**."
+    } >> "$GITHUB_STEP_SUMMARY"
+  fi
+  exit 0
+fi
 if $new_token; then
   info "Token:          $token"
   warn "Copy the token into Claude now and keep it private, like a password."
 else
   info "Token:          unchanged. To see it again:"
-  info "  az containerapp secret show -n $CONTAINER_APP -g $RESOURCE_GROUP --secret-name connector-token --query value -o tsv"
+  info "  $read_token"
 fi
 if $new_token; then
 cat <<EOF

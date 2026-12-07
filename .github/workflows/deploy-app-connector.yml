@@ -1,0 +1,173 @@
+# Deploys App Connector next to the enrichment platform. App Connector is the small
+# MCP server that lets Claude (and Chatdesk) work with an app through a custom connector.
+# It reuses what deploy-azure.yml built: the container registry, the Container Apps
+# environment, the same password-less sign-in (OIDC) and the same azure-poc approval.
+# Run deploy-azure once before this.
+#
+# Start it from GitHub: Actions > deploy-app-connector > Run workflow.
+#
+# Uses the secrets and variables deploy-azure.yml already has:
+#   Secrets:   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID
+#   Variables: AZURE_LOCATION, NAME_PREFIX
+# Optional, only when the connector should call an app's API instead of its built-in demo:
+#   Variables: APP_CONNECTOR_BASE_URL       the API's https:// address
+#              APP_CONNECTOR_OPENAPI_URL    its OpenAPI document, or
+#              APP_CONNECTOR_ACTIONS_FILE   a file inside app-connector/, like config/actions.json
+#              APP_CONNECTOR_APP_NAME       the name Claude uses for the app
+#              APP_CONNECTOR_AUTH_HEADER    header that carries the API key (default Authorization)
+#   Secret:    APP_CONNECTOR_AUTH_VALUE     that header's value, like "Bearer abc123"
+#
+# What it adds in Azure:
+#   RG-Security/id-app-connector           an identity that can only pull images from the registry
+#   RG-Ticket-Enrichment/ca-app-connector  the connector: 0.25 vCPU, 0.5 GiB, scales to zero, 1 replica at most
+# The connector token is a secret of ca-app-connector. It is never printed in these logs;
+# the run summary shows the command that reads it.
+name: deploy-app-connector
+
+on:
+  workflow_dispatch:
+    inputs:
+      allow_writes:
+        description: "Let Claude change data through the connector (you still approve each change)"
+        type: boolean
+        default: false
+      rotate_token:
+        description: "Make a new connector token (then update it in Claude)"
+        type: boolean
+        default: false
+      restrict_to_anthropic:
+        description: "Accept connections only from Anthropic's published IP ranges"
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write      # lets GitHub prove who it is to Azure (no stored password)
+  contents: read
+
+concurrency:
+  group: deploy-app-connector
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Connector tests
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: app-connector
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: app-connector/package-lock.json
+      - name: Install and test
+        run: |
+          npm ci --no-fund
+          npm test
+      - name: Check dependencies for known vulnerabilities
+        run: npm audit --omit=dev --audit-level=high || echo "::warning::npm audit reported vulnerabilities. Run 'npm audit' in app-connector for details."
+
+  deploy:
+    name: Deploy App Connector
+    needs: test
+    runs-on: ubuntu-24.04
+    environment: azure-poc          # same approval, and the same federated credential, as deploy-azure
+    env:
+      PREFIX: ${{ vars.NAME_PREFIX }}
+      LOCATION: ${{ vars.AZURE_LOCATION }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Sign in to Azure
+        uses: azure/login@7184910d9eb2b1c5e48f7073824a90609bb9b6d6 # v2.3.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: "1/4 Find the platform's registry and Container Apps environment"
+        id: find
+        run: |
+          set -euo pipefail
+          acr="$(az acr list -g RG-Ticket-Enrichment --query "[?starts_with(name, 'acr${PREFIX}')].name | [0]" -o tsv)"
+          [ -n "$acr" ] || { echo "::error::No registry named acr${PREFIX}... in RG-Ticket-Enrichment. Run deploy-azure first."; exit 1; }
+          env_id="$(az containerapp env show -g RG-Ticket-Enrichment -n "cae-${PREFIX}" --query id -o tsv 2>/dev/null || true)"
+          [ -n "$env_id" ] || { echo "::error::No Container Apps environment cae-${PREFIX} in RG-Ticket-Enrichment. Run deploy-azure first."; exit 1; }
+          {
+            echo "acr=$acr"
+            echo "acr_id=$(az acr show -n "$acr" --query id -o tsv)"
+            echo "registry=$(az acr show -n "$acr" --query loginServer -o tsv)"
+            echo "env_id=$env_id"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: "2/4 Build the image on this runner and push it to the registry"
+        env:
+          ACR: ${{ steps.find.outputs.acr }}
+          IMAGE: ${{ steps.find.outputs.registry }}/app-connector:${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Built here rather than with ACR Tasks, so the build itself uses no Azure time.
+          az acr login --name "$ACR"
+          docker build --pull -t "$IMAGE" app-connector
+          docker push "$IMAGE"
+
+      - name: "3/4 An identity that can only pull images"
+        id: identity
+        env:
+          ACR_ID: ${{ steps.find.outputs.acr_id }}
+        run: |
+          set -euo pipefail
+          # Its own identity, not the platform's id-<prefix>: that one can also read the platform's Key Vault secrets.
+          name="id-app-connector"
+          if ! az identity show -g RG-Security -n "$name" -o none 2>/dev/null; then
+            az identity create -g RG-Security -n "$name" -l "$LOCATION" --tags project=ticket-enrichment env=poc managedBy=github-actions -o none
+          fi
+          id="$(az identity show -g RG-Security -n "$name" --query id -o tsv)"
+          principal="$(az identity show -g RG-Security -n "$name" --query principalId -o tsv)"
+          if az role assignment list --scope "$ACR_ID" --query "[?principalId=='$principal'].roleDefinitionName" -o tsv | grep -qx AcrPull; then
+            echo "$name can already pull from the registry"
+          else
+            # a brand-new identity can take a minute to become visible to role assignments
+            for i in $(seq 1 12); do
+              if az role assignment create --assignee-object-id "$principal" --assignee-principal-type ServicePrincipal \
+                   --role AcrPull --scope "$ACR_ID" -o none 2>/dev/null; then
+                echo "granted AcrPull to $name"; break
+              fi
+              if [ "$i" = 12 ]; then
+                echo "::error::Couldn't grant AcrPull to $name. The deployment identity needs Role Based Access Control Administrator (PIPELINE-SETUP.md, step 3)."
+                exit 1
+              fi
+              echo "waiting for the new identity ($i/12)"; sleep 10
+            done
+          fi
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      - name: "4/4 Deploy App Connector and check that it answers"
+        working-directory: app-connector
+        env:
+          IMAGE: ${{ steps.find.outputs.registry }}/app-connector:${{ github.sha }}
+          RESOURCE_GROUP: RG-Ticket-Enrichment
+          ENVIRONMENT_ID: ${{ steps.find.outputs.env_id }}
+          CONTAINER_APP: ca-app-connector
+          REGISTRY_SERVER: ${{ steps.find.outputs.registry }}
+          REGISTRY_IDENTITY: ${{ steps.identity.outputs.id }}
+          ALLOW_WRITES: ${{ inputs.allow_writes }}
+          ROTATE_TOKEN: ${{ inputs.rotate_token }}
+          RESTRICT_TO_ANTHROPIC: ${{ inputs.restrict_to_anthropic }}
+          APP_NAME: ${{ vars.APP_CONNECTOR_APP_NAME }}
+          APP_BASE_URL: ${{ vars.APP_CONNECTOR_BASE_URL }}
+          OPENAPI_URL: ${{ vars.APP_CONNECTOR_OPENAPI_URL }}
+          ACTIONS_FILE: ${{ vars.APP_CONNECTOR_ACTIONS_FILE }}
+          APP_AUTH_HEADER: ${{ vars.APP_CONNECTOR_AUTH_HEADER }}
+          APP_AUTH_VALUE: ${{ secrets.APP_CONNECTOR_AUTH_VALUE }}
+          "YES": "true"         # no questions: the run itself was approved
+        run: ./deploy/deploy.sh

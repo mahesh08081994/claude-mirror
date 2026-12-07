@@ -1,5 +1,0 @@
-node_modules/
-.env
-.env.*
-# keep your real actions file out of the repository if it describes private APIs
-config/actions.json
